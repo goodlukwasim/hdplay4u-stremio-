@@ -1,5 +1,5 @@
 
-const { addonBuilder } = require("stremio-addon-sdk");
+const { addonBuilder, serveHTTP } = require("stremio-addon-sdk");
 const axios = require("axios");
 const cheerio = require("cheerio");
 
@@ -7,9 +7,9 @@ const BASE_URL = "https://hdplay4u.tv";
 
 const manifest = {
   id: "community.hdplay4u.search",
-  version: "1.0.0",
+  version: "1.0.1",
   name: "HDPlay4u Search",
-  description: "Search HDPlay4u movies and series",
+  description: "Search movies and web series on HDPlay4u",
   resources: ["catalog"],
   types: ["movie", "series"],
   catalogs: [
@@ -31,18 +31,35 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-builder.defineCatalogHandler(async ({ type, id, extra }) => {
+function absoluteUrl(url) {
+  if (!url) return undefined;
+
   try {
-    const query = (extra && extra.search || "").trim();
+    return new URL(url, BASE_URL).href;
+  } catch {
+    return undefined;
+  }
+}
 
-    if (!query) return { metas: [] };
+function cleanText(value) {
+  return (value || "").replace(/\s+/g, " ").trim();
+}
 
+builder.defineCatalogHandler(async ({ type, extra }) => {
+  const query = cleanText(extra?.search);
+
+  if (!query) {
+    return { metas: [] };
+  }
+
+  try {
     const response = await axios.get(
-      BASE_URL + "/?q=" + encodeURIComponent(query),
+      `${BASE_URL}/?q=${encodeURIComponent(query)}`,
       {
-        timeout: 15000,
+        timeout: 20000,
         headers: {
-          "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
+          "User-Agent":
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
           "Accept-Language": "en-US,en;q=0.9"
         }
       }
@@ -52,70 +69,98 @@ builder.defineCatalogHandler(async ({ type, id, extra }) => {
     const metas = [];
     const seen = new Set();
 
-    $('a[href*="/watch/"]').each((i, el) => {
-      const link = $(el);
+    $('a[href*="/watch/"]').each((index, element) => {
+      const link = $(element);
       const href = link.attr("href") || "";
-      const match = href.match(/\/watch\/(tt\d+)/);
+
+      const match = href.match(/\/watch\/(tt\d+)/i);
 
       if (!match) return;
 
       const imdbId = match[1];
-      if (seen.has(imdbId)) return;
-      seen.add(imdbId);
 
-      const card = link.closest("article, .item, .card, .movie, .poster, li");
+      if (seen.has(imdbId)) return;
+
+      const card = link.closest(
+        "article, .item, .card, .movie, .poster, li"
+      );
+
       const area = card.length ? card : link.parent();
 
-      const name = (
+      const image = link.find("img").first();
+
+      const name = cleanText(
         link.attr("title") ||
-        link.find("img").attr("alt") ||
-        area.text() ||
-        ""
-      ).replace(/\s+/g, " ").trim();
+        image.attr("alt") ||
+        area.find("h2, h3, h4, .title").first().text() ||
+        area.text()
+      );
 
       if (!name) return;
 
-      const text = (name + " " + area.text()).replace(/\s+/g, " ");
-      const isSeries = /\bS\d{1,2}\b|\bSeason\s*\d+/i.test(text);
+      const cardText = cleanText(area.text());
+      const fullText = `${name} ${cardText}`;
+
+      const isSeries =
+        /\b(tv series|web series|series|season\s*\d+|s\d{1,2}e\d{1,2})\b/i.test(
+          fullText
+        );
+
       const resultType = isSeries ? "series" : "movie";
 
       if (resultType !== type) return;
 
-      let poster =
-        link.find("img").attr("src") ||
-        link.find("img").attr("data-src") ||
-        area.find("img").attr("data-lazy-src") ||
-        "";
+      const poster = absoluteUrl(
+        image.attr("data-src") ||
+        image.attr("data-lazy-src") ||
+        image.attr("src") ||
+        area.find("img").first().attr("data-src") ||
+        area.find("img").first().attr("src")
+      );
 
-      if (poster && poster.startsWith("//")) {
-        poster = "https:" + poster;
-      } else if (poster.startsWith("/")) {
-        poster = BASE_URL + poster;
-      }
+      const yearMatch = fullText.match(/\b(?:19|20)\d{2}\b/);
 
-      const yearMatch = text.match(/\b(19|20)\d{2}\b/);
+      const pageUrl = absoluteUrl(href);
 
-      metas.push({
+      seen.add(imdbId);
+
+      const meta = {
         id: imdbId,
         type: resultType,
         name: name,
-        poster: poster || undefined,
-        releaseInfo: yearMatch ? yearMatch[0] : undefined,
-        description: "Found on HDPlay4u",
-        links: [{
-          name: "HDPlay4u",
-          category: "Website",
-          url: BASE_URL + href
-        }]
-      });
+        description: "Available on HDPlay4u"
+      };
+
+      if (poster) {
+        meta.poster = poster;
+      }
+
+      if (yearMatch) {
+        meta.releaseInfo = yearMatch[0];
+      }
+
+      if (pageUrl) {
+        meta.behaviorHints = {
+          defaultVideoId: imdbId
+        };
+      }
+
+      metas.push(meta);
     });
 
-    return { metas: metas.slice(0, 30) };
+    return {
+      metas: metas.slice(0, 30)
+    };
 
   } catch (error) {
     console.error("HDPlay4u search error:", error.message);
-    return { metas: [] };
+
+    return {
+      metas: []
+    };
   }
 });
 
-module.exports = builder.getInterface();
+serveHTTP(builder.getInterface(), {
+  port: process.env.PORT || 7000
+});
