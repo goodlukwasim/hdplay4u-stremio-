@@ -1,7 +1,7 @@
 
 {
   "name": "hdplay4u-stremio",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "HDPlay4u Stremio Search Addon",
   "main": "index.js",
   "scripts": {
