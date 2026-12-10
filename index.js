@@ -1,13 +1,14 @@
-
 const { addonBuilder, serveHTTP } = require("stremio-addon-sdk");
 const axios = require("axios");
-const cheerio = require("cheerio");
 
 const BASE_URL = "https://hdplay4u.tv";
+const SEARCH_API_URL = `${BASE_URL}/api/search.php`;
+const MAX_PAGES = 3;
+const MAX_RESULTS = 30;
 
 const manifest = {
   id: "community.hdplay4u.search",
-  version: "1.0.1",
+  version: "1.0.2",
   name: "HDPlay4u Search",
   description: "Search movies and web series on HDPlay4u",
   resources: ["catalog"],
@@ -31,6 +32,10 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
+function cleanText(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
 function absoluteUrl(url) {
   if (!url) return undefined;
 
@@ -41,8 +46,122 @@ function absoluteUrl(url) {
   }
 }
 
-function cleanText(value) {
-  return (value || "").replace(/\s+/g, " ").trim();
+function normalize(value) {
+  return cleanText(value)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+const STOP_WORDS = new Set([
+  "a", "an", "and", "of", "the", "to", "in", "on", "for"
+]);
+
+function queryTokens(query) {
+  const tokens = normalize(query).split(" ").filter(Boolean);
+  const significant = tokens.filter((token) => !STOP_WORDS.has(token));
+  return significant.length ? significant : tokens;
+}
+
+// The site search is deliberately fuzzy: searching a long title can return
+// titles matching only one word (e.g. "Night"). Keep only results that
+// actually match the whole query, an IMDb id, a year, a genre or a language.
+function matchesQuery(item, query) {
+  const normalizedQuery = normalize(query);
+  const imdbId = cleanText(item.imdb_id || item.imdb).toLowerCase();
+
+  if (/^tt\d+$/.test(normalizedQuery.replace(/ /g, ""))) {
+    return imdbId === normalizedQuery.replace(/ /g, "");
+  }
+
+  if (/^(?:19|20)\d{2}$/.test(normalizedQuery)) {
+    return String(item.year || "") === normalizedQuery;
+  }
+
+  const title = normalize(item.title);
+  if (title && title.includes(normalizedQuery)) return true;
+
+  const titleTokens = new Set(title.split(" ").filter(Boolean));
+  const tokens = queryTokens(query);
+  if (
+    tokens.length &&
+    tokens.every(
+      (token) =>
+        titleTokens.has(token) ||
+        [...titleTokens].some((titleToken) => titleToken.startsWith(token))
+    )
+  ) {
+    return true;
+  }
+
+  const extraFields = [
+    ...(Array.isArray(item.genre_names) ? item.genre_names : []),
+    ...(Array.isArray(item.languages) ? item.languages : []),
+    ...(Array.isArray(item.langs) ? item.langs : [])
+  ].map(normalize);
+
+  return extraFields.includes(normalizedQuery);
+}
+
+function resultType(item) {
+  const mediaType = cleanText(item.media_type).toLowerCase();
+  if (mediaType === "series" || mediaType === "tv") return "series";
+  if (mediaType === "movie") return "movie";
+
+  const watchPath = cleanText(item.watch);
+  if (watchPath.startsWith("/series/")) return "series";
+  if (watchPath.startsWith("/watch/")) return "movie";
+
+  return undefined;
+}
+
+function toMeta(item, type) {
+  const imdbId = cleanText(item.imdb_id || item.imdb).toLowerCase();
+  const name = cleanText(item.title);
+
+  if (!/^tt\d+$/.test(imdbId) || !name) return undefined;
+
+  const meta = {
+    id: imdbId,
+    type,
+    name,
+    description: cleanText(item.overview) || "Available on HDPlay4u"
+  };
+
+  const poster = absoluteUrl(
+    item.poster_url || item.poster || item.poster_sm || item.backdrop
+  );
+  if (poster) meta.poster = poster;
+
+  const background = absoluteUrl(item.backdrop);
+  if (background) meta.background = background;
+
+  if (item.year) meta.releaseInfo = String(item.year);
+  if (item.runtime) meta.runtime = cleanText(item.runtime);
+  if (Array.isArray(item.genre_names) && item.genre_names.length) {
+    meta.genres = item.genre_names.map(cleanText).filter(Boolean);
+  }
+
+  return meta;
+}
+
+async function searchPage(query, page) {
+  const response = await axios.get(SEARCH_API_URL, {
+    params: { q: query, page },
+    timeout: 20000,
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
+      "Accept-Language": "en-US,en;q=0.9",
+      Accept: "application/json",
+      Referer: `${BASE_URL}/?q=${encodeURIComponent(query)}`
+    }
+  });
+
+  return response.data || {};
 }
 
 builder.defineCatalogHandler(async ({ type, extra }) => {
@@ -53,111 +172,46 @@ builder.defineCatalogHandler(async ({ type, extra }) => {
   }
 
   try {
-    const response = await axios.get(
-      `${BASE_URL}/?q=${encodeURIComponent(query)}`,
-      {
-        timeout: 20000,
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
-          "Accept-Language": "en-US,en;q=0.9"
-        }
-      }
-    );
-
-    const $ = cheerio.load(response.data);
     const metas = [];
     const seen = new Set();
+    let pages = 1;
 
-    $('a[href*="/watch/"]').each((index, element) => {
-      const link = $(element);
-      const href = link.attr("href") || "";
+    // The API mixes movies and series, so keep paging (within a small
+    // limit) until this catalog has enough results of its own type.
+    for (let page = 1; page <= Math.min(pages, MAX_PAGES); page += 1) {
+      const data = await searchPage(query, page);
+      pages = Number(data.pages) || 1;
 
-      const match = href.match(/\/watch\/(tt\d+)/i);
+      const items = Array.isArray(data.items) ? data.items : [];
 
-      if (!match) return;
+      for (const item of items) {
+        if (resultType(item) !== type) continue;
+        if (!matchesQuery(item, query)) continue;
 
-      const imdbId = match[1];
+        const meta = toMeta(item, type);
+        if (!meta || seen.has(meta.id)) continue;
 
-      if (seen.has(imdbId)) return;
+        seen.add(meta.id);
+        metas.push(meta);
 
-      const card = link.closest(
-        "article, .item, .card, .movie, .poster, li"
-      );
-
-      const area = card.length ? card : link.parent();
-
-      const image = link.find("img").first();
-
-      const name = cleanText(
-        link.attr("title") ||
-        image.attr("alt") ||
-        area.find("h2, h3, h4, .title").first().text() ||
-        area.text()
-      );
-
-      if (!name) return;
-
-      const cardText = cleanText(area.text());
-      const fullText = `${name} ${cardText}`;
-
-      const isSeries =
-        /\b(tv series|web series|series|season\s*\d+|s\d{1,2}e\d{1,2})\b/i.test(
-          fullText
-        );
-
-      const resultType = isSeries ? "series" : "movie";
-
-      if (resultType !== type) return;
-
-      const poster = absoluteUrl(
-        image.attr("data-src") ||
-        image.attr("data-lazy-src") ||
-        image.attr("src") ||
-        area.find("img").first().attr("data-src") ||
-        area.find("img").first().attr("src")
-      );
-
-      const yearMatch = fullText.match(/\b(?:19|20)\d{2}\b/);
-
-      const pageUrl = absoluteUrl(href);
-
-      seen.add(imdbId);
-
-      const meta = {
-        id: imdbId,
-        type: resultType,
-        name: name,
-        description: "Available on HDPlay4u"
-      };
-
-      if (poster) {
-        meta.poster = poster;
+        if (metas.length >= MAX_RESULTS) break;
       }
 
-      if (yearMatch) {
-        meta.releaseInfo = yearMatch[0];
-      }
-
-      if (pageUrl) {
-        meta.behaviorHints = {
-          defaultVideoId: imdbId
-        };
-      }
-
-      metas.push(meta);
-    });
+      if (metas.length >= MAX_RESULTS || items.length === 0) break;
+    }
 
     return {
-      metas: metas.slice(0, 30)
+      metas,
+      cacheMaxAge: 1800
     };
-
   } catch (error) {
-    console.error("HDPlay4u search error:", error.message);
+    console.error(
+      "HDPlay4u search error:",
+      error.response?.status || "",
+      error.message
+    );
 
-    return {
-      metas: []
-    };
+    return { metas: [] };
   }
 });
 
