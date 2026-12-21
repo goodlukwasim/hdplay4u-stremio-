@@ -11,7 +11,7 @@ const manifest = {
   version: "1.0.2",
   name: "HDPlay4u Search",
   description: "Search movies and web series on HDPlay4u",
-  resources: ["catalog"],
+  resources: ["catalog", "stream"],
   types: ["movie", "series"],
   catalogs: [
     {
