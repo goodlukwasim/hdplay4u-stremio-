@@ -215,6 +215,99 @@ builder.defineCatalogHandler(async ({ type, extra }) => {
   }
 });
 
+async function getCinemetaTitle(type, id) {
+  const response = await axios.get(
+    `https://v3-cinemeta.strem.io/meta/${type}/${id}.json`,
+    { timeout: 15000 }
+  );
+  return cleanText(response.data?.meta?.name);
+}
+
+async function findArchiveStreams(title) {
+  const safeTitle = title.replace(/["\\]/g, " ").trim();
+
+  const response = await axios.get(
+    "https://archive.org/advancedsearch.php",
+    {
+      params: {
+        q: `mediatype:movies AND title:"${safeTitle}"`,
+        "fl[]": ["identifier", "title", "licenseurl"],
+        rows: 10,
+        output: "json"
+      },
+      timeout: 20000
+    }
+  );
+
+  const docs = response.data?.response?.docs || [];
+  const streams = [];
+
+  for (const item of docs) {
+    const license = cleanText(item.licenseurl).toLowerCase();
+
+    const allowed =
+      license.includes("publicdomain") ||
+      /creativecommons\.org\/licenses\/by(?:-sa)?\//.test(license) ||
+      license.includes("creativecommons.org/publicdomain/zero");
+
+    if (!allowed || !item.identifier) continue;
+
+    try {
+      const filesResponse = await axios.get(
+        `https://archive.org/metadata/${encodeURIComponent(item.identifier)}/files`,
+        { timeout: 15000 }
+      );
+
+      const files = filesResponse.data?.result || [];
+
+      const video = files.find(file =>
+        typeof file.name === "string" &&
+        /\.mp4$/i.test(file.name) &&
+        !/sample|trailer|preview/i.test(file.name)
+      );
+
+      if (!video) continue;
+
+      const url =
+        `https://archive.org/download/${encodeURIComponent(item.identifier)}/` +
+        video.name.split("/").map(encodeURIComponent).join("/");
+
+      streams.push({
+        name: "Internet Archive • MP4",
+        title: `${item.title || title} • ${license.includes("publicdomain") ? "Public Domain" : "Creative Commons"}`,
+        url
+      });
+
+      if (streams.length >= 3) break;
+    } catch (error) {
+      console.error("Archive file lookup:", error.message);
+    }
+  }
+
+  return streams;
+}
+
+builder.defineStreamHandler(async ({ type, id }) => {
+  if (type !== "movie" || !/^tt\d+$/.test(id)) {
+    return { streams: [] };
+  }
+
+  try {
+    const title = await getCinemetaTitle(type, id);
+    if (!title) return { streams: [] };
+
+    const streams = await findArchiveStreams(title);
+
+    return {
+      streams,
+      cacheMaxAge: 3600
+    };
+  } catch (error) {
+    console.error("Stream lookup error:", error.message);
+    return { streams: [] };
+  }
+});
+
 serveHTTP(builder.getInterface(), {
   port: process.env.PORT || 7000
 });
